@@ -3,7 +3,7 @@
 AzeDev serverindəki layihələrin GitHub Actions-sız deployu.
 
 ```
-push → GitHub webhook → https://deploy.azedev.com/hook (nginx)
+push → GitHub webhook → https://deploy.azedev.com/hook (nginx → Cloudflare proxy arxasında)
      → deploy-webhook (pm2, 127.0.0.1:9000, imza yoxlanılır)
      → deploy <layihə>
 ```
