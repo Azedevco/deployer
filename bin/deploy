@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# deploy — AzeDev serverində layihələri GitHub Actions-sız deploy edir.
+#
+#   deploy <layihə> [--ref <sha|branch>]   origin/<BRANCH> (və ya verilən ref) deploy olunur
+#   deploy <layihə> --rollback             son uğurlu deploydan əvvəlkinə qayıdır
+#   deploy status                          hər layihənin son nəticəsi
+#   deploy logs <layihə> [N]               son logun sonu (default 80 sətir)
+#   deploy list                            konfiqurasiya olunmuş layihələr
+#
+# Axın: kilid → fetch → ayrıca iş qovluğunda check (test/lint/build) → canlı qovluqda release
+# → health. Check yıxılsa canlıya toxunulmur. Release/health yıxılsa canlı qovluq əvvəlki
+# commit-ə qaytarılır və release yenidən işlədilir (DB miqrasiyaları geri qaytarılmır).
+set -uo pipefail
+
+ROOT="${DEPLOYER_ROOT:-$HOME/deployer}"
+PROJECTS="$ROOT/projects"; STATE="$ROOT/state"; LOGS="$ROOT/logs"; WORK="$ROOT/work"; RUN="$ROOT/run"
+mkdir -p "$STATE" "$LOGS" "$WORK" "$RUN"
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+# Gizli dəyərlər (Cloudflare token, GitHub token, Telegram) — git-ə düşmür.
+[ -f "$ROOT/secrets.env" ] && set -a && . "$ROOT/secrets.env" && set +a
+
+die() { echo "deploy: $*" >&2; exit 2; }
+log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+
+cmd_list() { for f in "$PROJECTS"/*.sh; do basename "$f" .sh; done; }
+
+cmd_status() {
+  printf '%-20s %-8s %-9s %-20s %s\n' LAYİHƏ NƏTİCƏ COMMIT VAXT LOG
+  for name in $(cmd_list); do
+    f="$STATE/$name.last"
+    if [ -f "$f" ]; then
+      # shellcheck disable=SC1090
+      . "$f"; printf '%-20s %-8s %-9s %-20s %s\n' "$name" "$result" "${sha:0:8}" "$when" "$logfile"
+    else
+      printf '%-20s %s\n' "$name" "-"
+    fi
+  done
+}
+
+cmd_logs() {
+  [ -n "${1:-}" ] || die "istifadə: deploy logs <layihə> [N]"
+  f=$(ls -1t "$LOGS/$1"/*.log 2>/dev/null | head -1) || true
+  [ -n "$f" ] || die "$1 üçün log yoxdur"
+  echo "== $f"; tail -n "${2:-80}" "$f"
+}
+
+# GitHub commit statusu (Actions-dakı ✓/✗ kimi). GITHUB_TOKEN yoxdursa susur.
+gh_status() { # state description
+  [ -n "${GITHUB_TOKEN:-}" ] && [ -n "${REPO:-}" ] && [ -n "${target:-}" ] || return 0
+  curl -fsS -o /dev/null -X POST -H "Authorization: Bearer $GITHUB_TOKEN" \
+    -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/statuses/$target" \
+    -d "{\"state\":\"$1\",\"context\":\"deploy/azedev\",\"description\":\"$2\"}" || true
+}
+
+notify() { # mətn
+  [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ] || return 0
+  curl -fsS -o /dev/null "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
+    --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$1" || true
+}
+
+save_state() { # result sha
+  printf 'result=%s\nsha=%s\nwhen=%q\nlogfile=%q\n' "$1" "$2" "$(date '+%F %T')" "$logfile" > "$STATE/$name.last"
+  echo "$(date '+%F %T') $1 $2" >> "$STATE/$name.history"
+  [ "$1" = ok ] && echo "$2" >> "$STATE/$name.ok"
+}
+
+# --- layihə hook-larının default-ları (projects/<ad>.sh əvəz edir) ---
+BRANCH=main
+check()   { :; }   # iş qovluğunda ($WORK/<ad>): install, lint, typecheck, test, build
+release() { :; }   # canlı qovluqda ($DIR): asılılıqlar, miqrasiya, restart
+health()  { :; }   # release-dən sonra: yeni kodun işlədiyini yoxla
+publish() { :; }   # health-dən sonra: statik web (Cloudflare Pages və s.), iş qovluğundan
+
+# release və health eyni subshell-də: release-də təyin olunan dəyişənlər (köhnə PID-lər) health-ə çatır.
+release_and_health() { release; log "── health"; health; }
+
+# Mərhələ öz subshell-ində, set -e ilə. Çağıran onu ||/&& içində İŞLƏTMƏMƏLİDİR:
+# bash o kontekstdə set -e-ni (subshell daxilində də) söndürür. Həmişə: phase ...; rc=$?
+phase() { ( set -e; cd "$1"; "$2" ); }
+
+# Yoxlama üçün ayrıca checkout: canlı qovluğa toxunmadan test/build.
+prepare_work() {
+  local w="$WORK/$name"
+  if [ ! -d "$w/.git" ]; then
+    rm -rf "$w"; git clone -q --shared "$DIR" "$w" || return 1
+    git -C "$w" remote set-url origin "$(git -C "$DIR" remote get-url origin)"
+  fi
+  git -C "$w" fetch -q origin "$target" 2>/dev/null || git -C "$w" fetch -q origin || return 1
+  git -C "$w" checkout -q --force "$target" && git -C "$w" clean -qfdx -e node_modules -e .venv || return 1
+  # Layihənin .env-i build/test üçün lazım ola bilər (git-də deyil).
+  for f in $ENV_FILES; do [ -f "$DIR/$f" ] && cp "$DIR/$f" "$w/$f"; done
+  echo "$w"
+}
+
+run_deploy() {
+  local mode="$1" ref="${2:-}"
+  exec 9>"$RUN/$name.lock"
+  if ! flock -n 9; then log "başqa deploy gedir, gözlənilir..."; flock 9; fi
+
+  cd "$DIR" || die "$DIR yoxdur"
+  git fetch -q --prune origin || { log "git fetch alınmadı"; return 1; }
+  prev=$(git rev-parse HEAD)
+
+  if [ "$mode" = rollback ]; then
+    target=$(grep -vx "$prev" "$STATE/$name.ok" 2>/dev/null | tail -1)
+    [ -n "$target" ] || { log "geri qayıtmaq üçün əvvəlki uğurlu deploy yoxdur"; return 1; }
+    log "ROLLBACK $name: ${prev:0:8} → ${target:0:8}"
+  else
+    target=$(git rev-parse --verify -q "origin/${ref:-$BRANCH}^{commit}" || git rev-parse --verify -q "${ref}^{commit}") \
+      || { log "ref tapılmadı: ${ref:-origin/$BRANCH}"; return 1; }
+    if [ "$target" = "$prev" ] && [ -z "$ref" ] && [ -z "${FORCE:-}" ]; then
+      log "$name artıq ${target:0:8}-dədir, dəyişiklik yoxdur (FORCE=1 ilə məcburi)"; return 0
+    fi
+    if [ -z "$ref" ] && [ -z "${FORCE:-}" ] && grep -qx "result=fail" "$STATE/$name.last" 2>/dev/null \
+       && grep -qx "sha=$target" "$STATE/$name.last"; then
+      log "${target:0:8} artıq yıxılıb, təkrarlanmır (yeni push və ya FORCE=1 deploy $name)"; SKIPPED=1; return 0
+    fi
+    log "DEPLOY $name: ${prev:0:8} → ${target:0:8} ($(git log -1 --format=%s "$target"))"
+  fi
+  gh_status pending "deploy gedir"
+
+  local rc
+  if [ "$mode" != rollback ] && [ -z "${SKIP_CHECK:-}" ]; then
+    log "── check (iş qovluğu)"
+    W=$(prepare_work) || { log "iş qovluğu hazırlanmadı"; return 1; }
+    phase "$W" check; rc=$?
+    [ "$rc" = 0 ] || { log "CHECK YIXILDI — canlıya toxunulmadı"; return 1; }
+  else
+    W="$DIR"
+  fi
+
+  log "── release (canlı: $DIR)"
+  git -C "$DIR" reset -q --hard "$target"
+  phase "$DIR" release_and_health; rc=$?
+  if [ "$rc" = 0 ]; then
+    if [ "$mode" != rollback ]; then
+      log "── publish"
+      phase "$W" publish; rc=$?
+      [ "$rc" = 0 ] || { log "PUBLISH YIXILDI (server tərəfi yenidir)"; return 1; }
+    fi
+    return 0
+  fi
+
+  log "RELEASE/HEALTH YIXILDI — ${prev:0:8}-ə qaytarılır (DB miqrasiyaları geri qaytarılmır)"
+  git -C "$DIR" reset -q --hard "$prev"
+  phase "$DIR" release_and_health; rc=$?
+  if [ "$rc" = 0 ]; then log "köhnə versiya bərpa olundu"; else log "DİQQƏT: köhnə versiya da qalxmadı, əl ilə bax!"; fi
+  return 1
+}
+
+main() {
+  case "${1:-}" in
+    ""|-h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    list) cmd_list; exit ;;
+    status) cmd_status; exit ;;
+    logs) shift; cmd_logs "$@"; exit ;;
+  esac
+  name="$1"; shift
+  conf="$PROJECTS/$name.sh"; [ -f "$conf" ] || die "naməlum layihə: $name ($(cmd_list | tr '\n' ' '))"
+  DIR=""; REPO=""; ENV_FILES=""
+  # shellcheck disable=SC1090
+  . "$conf"
+  [ -n "$DIR" ] || die "$conf: DIR təyin olunmayıb"
+
+  local mode=deploy ref=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --rollback) mode=rollback ;;
+      --ref) ref="${2:-}"; shift ;;
+      *) die "naməlum arqument: $1" ;;
+    esac; shift
+  done
+
+  mkdir -p "$LOGS/$name"
+  logfile="$LOGS/$name/$(date '+%Y%m%d-%H%M%S').log"
+  ls -1t "$LOGS/$name"/*.log 2>/dev/null | tail -n +51 | xargs -r rm -f   # son 50 log qalır
+  started=$(date +%s)
+
+  run_deploy "$mode" "$ref" > >(tee -a "$logfile") 2>&1
+  rc=$?
+  sleep 0.2   # tee bitsin
+  dur=$(( $(date +%s) - started ))s
+  if [ "$rc" = 0 ]; then
+    if [ -z "${SKIPPED:-}" ] && [ -n "${target:-}" ] && [ "$target" != "${prev:-}" ] || [ -n "${FORCE:-}${ref}" ] || [ "$mode" = rollback ]; then
+      save_state ok "$target"; gh_status success "deploy oldu ($dur)"
+      notify "✅ $name ${mode} ${target:0:8} ($dur)"
+    fi
+    log "UĞURLU ($dur)" | tee -a "$logfile"
+  else
+    [ -n "${target:-}" ] && save_state fail "$target"; gh_status failure "deploy yıxıldı, serverdə: deploy logs $name"
+    notify "❌ $name ${mode} ${target:0:8} yıxıldı ($dur). deploy logs $name"
+    log "YIXILDI ($dur) — log: $logfile" | tee -a "$logfile"
+  fi
+  exit "$rc"
+}
+
+main "$@"

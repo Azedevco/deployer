@@ -1,0 +1,8 @@
+# Serverdə yaranan iş faylları — git-də yoxdur
+/secrets.env
+/state/
+/logs/
+/work/
+/cache/
+/run/
+__pycache__/
