@@ -2,7 +2,6 @@
 DIR=/home/azedev/Projects/TalentAI/TalentAI-Frontend
 REPO=Azedevco/TalentAI-Frontend
 BRANCH=main
-ENV_FILES=".env"
 
 check() {
   bun install --frozen-lockfile

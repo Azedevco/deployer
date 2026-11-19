@@ -16,7 +16,14 @@ set -uo pipefail
 ROOT="${DEPLOYER_ROOT:-$HOME/deployer}"
 PROJECTS="$ROOT/projects"; STATE="$ROOT/state"; LOGS="$ROOT/logs"; WORK="$ROOT/work"; RUN="$ROOT/run"
 mkdir -p "$STATE" "$LOGS" "$WORK" "$RUN"
-export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+# Node 24 deployer-in özünündür (CI ilə eyni; oxlint.config.ts Node 22-də yüklənmir). Sistem node-una toxunmur.
+NODE_VERSION=24.11.1
+export PATH="$ROOT/cache/node-v$NODE_VERSION/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+ensure_node() {
+  [ -x "$ROOT/cache/node-v$NODE_VERSION/bin/node" ] && return 0
+  mkdir -p "$ROOT/cache" && curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" \
+    | tar -xJ -C "$ROOT/cache" && mv "$ROOT/cache/node-v$NODE_VERSION-linux-x64" "$ROOT/cache/node-v$NODE_VERSION"
+}
 # Gizli dəyərlər (Cloudflare token, GitHub token, Telegram) — git-ə düşmür.
 [ -f "$ROOT/secrets.env" ] && set -a && . "$ROOT/secrets.env" && set +a
 
@@ -88,8 +95,7 @@ prepare_work() {
   fi
   git -C "$w" fetch -q origin "$target" 2>/dev/null || git -C "$w" fetch -q origin || return 1
   git -C "$w" checkout -q --force "$target" && git -C "$w" clean -qfdx -e node_modules -e .venv || return 1
-  # Layihənin .env-i build/test üçün lazım ola bilər (git-də deyil).
-  for f in $ENV_FILES; do [ -f "$DIR/$f" ] && cp "$DIR/$f" "$w/$f"; done
+  # Canlı .env KOPYALANMIR: testlər CI-dakı kimi təmiz mühitdə işləməlidir (production .env testləri pozur).
   echo "$w"
 }
 
@@ -122,7 +128,7 @@ run_deploy() {
 
   local rc
   if [ "$mode" != rollback ] && [ -z "${SKIP_CHECK:-}" ]; then
-    log "── check (iş qovluğu)"
+    log "── check (iş qovluğu, node $(ensure_node && node -v))"
     W=$(prepare_work) || { log "iş qovluğu hazırlanmadı"; return 1; }
     phase "$W" check; rc=$?
     [ "$rc" = 0 ] || { log "CHECK YIXILDI — canlıya toxunulmadı"; return 1; }
@@ -159,7 +165,7 @@ main() {
   esac
   name="$1"; shift
   conf="$PROJECTS/$name.sh"; [ -f "$conf" ] || die "naməlum layihə: $name ($(cmd_list | tr '\n' ' '))"
-  DIR=""; REPO=""; ENV_FILES=""
+  DIR=""; REPO=""
   # shellcheck disable=SC1090
   . "$conf"
   [ -n "$DIR" ] || die "$conf: DIR təyin olunmayıb"

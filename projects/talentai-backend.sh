@@ -3,7 +3,6 @@
 DIR=/home/azedev/Projects/TalentAI/TalentAI-Backend
 REPO=Azedevco/TalentAI-Backend
 BRANCH=main
-ENV_FILES=".env"
 
 check() {
   uv sync --frozen --group dev

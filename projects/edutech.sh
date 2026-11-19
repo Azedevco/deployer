@@ -2,7 +2,6 @@
 DIR=/home/azedev/Projects/EduTech
 REPO=Azedevco/EduTech
 BRANCH=main
-ENV_FILES=".env"
 
 check() {
   bun install --frozen-lockfile

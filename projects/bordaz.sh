@@ -2,7 +2,6 @@
 DIR=/home/azedev/Projects/bordaz
 REPO=Azedevco/bordaz
 BRANCH=main
-ENV_FILES=".env"
 KEPT=$HOME/deployer/cache/bordaz-web-assets
 
 check() {

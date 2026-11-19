@@ -30,7 +30,7 @@ SKIP_CHECK=1 deploy <ad>      testsiz (yalnız təcili hal)
 ## Yeni layihə əlavə etmək
 
 1. `projects/<ad>.sh` yarat (nümunə: `projects/edutech.sh`):
-   - `DIR` — serverdəki canlı checkout, `REPO` — `Org/Repo` (webhook bununla tanıyır), `BRANCH`, `ENV_FILES` (iş qovluğuna kopyalanan git-də olmayan fayllar).
+   - `DIR` — serverdəki canlı checkout, `REPO` — `Org/Repo` (webhook bununla tanıyır), `BRANCH`.
    - `check` / `release` / `health` / `publish` — lazım olanlar. Hər biri `set -e` ilə işləyir.
 2. PR → `main`-ə merge. Server özünü yeniləyir (bu repo da `projects/deployer.sh` ilə deploy olunur).
 3. Layihə reposuna webhook: URL `https://deploy.azedev.com/hook`, content type `application/json`, secret serverdəki `~/deployer/secrets.env`-dəki `WEBHOOK_SECRET`, event: yalnız `push`.
