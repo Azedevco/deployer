@@ -18,6 +18,8 @@ PROJECTS="$ROOT/projects"; STATE="$ROOT/state"; LOGS="$ROOT/logs"; WORK="$ROOT/w
 mkdir -p "$STATE" "$LOGS" "$WORK" "$RUN"
 # Node 24 deployer-in özünündür (CI ilə eyni; oxlint.config.ts Node 22-də yüklənmir). Sistem node-una toxunmur.
 NODE_VERSION=24.11.1
+# pm2-dən miras qalan IPC dəyişəni bun/node-u yıxır (posix_spawn EBADF) — həmişə sil.
+unset NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_APP_INSTANCE
 export PATH="$ROOT/cache/node-v$NODE_VERSION/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"
 ensure_node() {
   [ -x "$ROOT/cache/node-v$NODE_VERSION/bin/node" ] && return 0

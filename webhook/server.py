@@ -48,6 +48,20 @@ if not SECRET:
     sys.exit("WEBHOOK_SECRET yoxdur (secrets.env)")
 
 
+# pm2-nin öz mühiti deploy-a keçməməlidir: NODE_CHANNEL_FD bun/node-a mövcud olmayan IPC fd-sini
+# göstərir (posix_spawn EBADF), pm_*/status və s. isə layihə skriptlərini çaşdıra bilər.
+PM2_KEYS = {"name", "namespace", "exec_interpreter", "merge_logs", "vizion", "autostart", "autorestart",
+            "watch", "instance_var", "pmx", "automation", "treekill", "username", "windowsHide",
+            "kill_retry_time", "exec_mode", "instances", "km_link", "vizion_running", "unique_id", "status",
+            "created_at", "restart_time", "unstable_restarts", "prev_restart_delay", "exit_code",
+            "NODE_APP_INSTANCE", "PM2_USAGE", "PM2_HOME", "WEBHOOK_SECRET"}
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items()
+            if k not in PM2_KEYS and not k.startswith(("NODE_CHANNEL", "pm_"))}
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, code, msg):
         body = (msg + "\n").encode()
@@ -94,7 +108,7 @@ class Handler(BaseHTTPRequestHandler):
         # setsid -f: deploy webhook-un uşağı olmur (init-ə keçir). Webhook dərhal cavab verir
         # (GitHub 10 s gözləyir), pm2 restart deploy-webhook isə gedən deployu öldürmür.
         subprocess.Popen(["setsid", "-f", str(ROOT / "bin" / "deploy"), name], stdin=subprocess.DEVNULL,
-                         stdout=logf, stderr=logf)
+                         stdout=logf, stderr=logf, env=clean_env())
         self.log_message("deploy %s başladı (%s %s)", name, repo, (p.get("after") or "")[:8])
         return self.reply(202, f"deploy {name} started")
 
