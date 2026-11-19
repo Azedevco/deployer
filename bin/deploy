@@ -2,6 +2,7 @@
 # deploy — AzeDev serverində layihələri GitHub Actions-sız deploy edir.
 #
 #   deploy <layihə> [--ref <sha|branch>]   origin/<BRANCH> (və ya verilən ref) deploy olunur
+#   deploy <layihə> --check-only           yalnız check (canlıya toxunmur)
 #   deploy <layihə> --rollback             son uğurlu deploydan əvvəlkinə qayıdır
 #   deploy status                          hər layihənin son nəticəsi
 #   deploy logs <layihə> [N]               son logun sonu (default 80 sətir)
@@ -108,7 +109,7 @@ run_deploy() {
   else
     target=$(git rev-parse --verify -q "origin/${ref:-$BRANCH}^{commit}" || git rev-parse --verify -q "${ref}^{commit}") \
       || { log "ref tapılmadı: ${ref:-origin/$BRANCH}"; return 1; }
-    if [ "$target" = "$prev" ] && [ -z "$ref" ] && [ -z "${FORCE:-}" ]; then
+    if [ "$target" = "$prev" ] && [ -z "$ref" ] && [ -z "${FORCE:-}" ] && [ "$mode" != check ]; then
       log "$name artıq ${target:0:8}-dədir, dəyişiklik yoxdur (FORCE=1 ilə məcburi)"; return 0
     fi
     if [ -z "$ref" ] && [ -z "${FORCE:-}" ] && grep -qx "result=fail" "$STATE/$name.last" 2>/dev/null \
@@ -117,7 +118,7 @@ run_deploy() {
     fi
     log "DEPLOY $name: ${prev:0:8} → ${target:0:8} ($(git log -1 --format=%s "$target"))"
   fi
-  gh_status pending "deploy gedir"
+  [ "$mode" = check ] || gh_status pending "deploy gedir"
 
   local rc
   if [ "$mode" != rollback ] && [ -z "${SKIP_CHECK:-}" ]; then
@@ -125,6 +126,7 @@ run_deploy() {
     W=$(prepare_work) || { log "iş qovluğu hazırlanmadı"; return 1; }
     phase "$W" check; rc=$?
     [ "$rc" = 0 ] || { log "CHECK YIXILDI — canlıya toxunulmadı"; return 1; }
+    [ "$mode" = check ] && { log "check keçdi (--check-only, canlıya toxunulmadı)"; CHECKONLY=1; return 0; }
   else
     W="$DIR"
   fi
@@ -150,7 +152,7 @@ run_deploy() {
 
 main() {
   case "${1:-}" in
-    ""|-h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    ""|-h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     list) cmd_list; exit ;;
     status) cmd_status; exit ;;
     logs) shift; cmd_logs "$@"; exit ;;
@@ -166,6 +168,7 @@ main() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --rollback) mode=rollback ;;
+      --check-only) mode=check ;;
       --ref) ref="${2:-}"; shift ;;
       *) die "naməlum arqument: $1" ;;
     esac; shift
@@ -181,14 +184,15 @@ main() {
   sleep 0.2   # tee bitsin
   dur=$(( $(date +%s) - started ))s
   if [ "$rc" = 0 ]; then
-    if [ -z "${SKIPPED:-}" ] && [ -n "${target:-}" ] && [ "$target" != "${prev:-}" ] || [ -n "${FORCE:-}${ref}" ] || [ "$mode" = rollback ]; then
+    if [ -z "${SKIPPED:-}${CHECKONLY:-}" ] && [ -n "${target:-}" ] && [ "$target" != "${prev:-}" ] || [ -n "${FORCE:-}${ref}" ] || [ "$mode" = rollback ]; then
       save_state ok "$target"; gh_status success "deploy oldu ($dur)"
       notify "✅ $name ${mode} ${target:0:8} ($dur)"
     fi
     log "UĞURLU ($dur)" | tee -a "$logfile"
   else
-    [ -n "${target:-}" ] && save_state fail "$target"; gh_status failure "deploy yıxıldı, serverdə: deploy logs $name"
-    notify "❌ $name ${mode} ${target:0:8} yıxıldı ($dur). deploy logs $name"
+    [ -n "${target:-}" ] && [ "$mode" != check ] && save_state fail "$target"
+    [ "$mode" = check ] || gh_status failure "deploy yıxıldı, serverdə: deploy logs $name"
+    [ "$mode" = check ] || notify "❌ $name ${mode} ${target:0:8} yıxıldı ($dur). deploy logs $name"
     log "YIXILDI ($dur) — log: $logfile" | tee -a "$logfile"
   fi
   exit "$rc"

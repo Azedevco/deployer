@@ -21,6 +21,7 @@ deploy status                 hamısının son nəticəsi
 deploy <ad>                   origin/main-i deploy et (dəyişiklik yoxdursa heç nə etmir)
 FORCE=1 deploy <ad>           eyni / yıxılmış commit-i yenidən
 deploy <ad> --ref <sha>       konkret commit
+deploy <ad> --check-only     yalnız test/build, canlıya toxunmur
 deploy <ad> --rollback        əvvəlki uğurlu deploya qayıt
 deploy logs <ad> [N]          son log
 SKIP_CHECK=1 deploy <ad>      testsiz (yalnız təcili hal)
