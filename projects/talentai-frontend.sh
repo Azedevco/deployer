@@ -13,7 +13,5 @@ check() {
 }
 
 publish() {
-  : "${CLOUDFLARE_API_TOKEN:?secrets.env-də CLOUDFLARE_API_TOKEN yoxdur}"
-  (cd /tmp && bunx wrangler@4 pages deploy "$OLDPWD/build" --project-name=talentai \
-     --branch=main --commit-hash="$(git -C "$OLDPWD" rev-parse HEAD)" --commit-dirty=true)
+  pages_deploy build talentai
 }

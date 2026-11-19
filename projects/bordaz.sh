@@ -46,7 +46,5 @@ publish() {
   find "$KEPT" -type f -mtime +14 -delete
   cp -an "$KEPT/." apps/web/dist/client/assets/
   cp -an apps/web/dist/client/assets/. "$KEPT/"
-  : "${CLOUDFLARE_API_TOKEN:?secrets.env-də CLOUDFLARE_API_TOKEN yoxdur}"
-  (cd /tmp && bunx wrangler@4 pages deploy "$OLDPWD/apps/web/dist/client" --project-name=bordaz \
-     --branch=main --commit-hash="$(git -C "$OLDPWD" rev-parse HEAD)" --commit-dirty=true)
+  pages_deploy apps/web/dist/client bordaz
 }

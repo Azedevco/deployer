@@ -58,8 +58,10 @@ PM2_KEYS = {"name", "namespace", "exec_interpreter", "merge_logs", "vizion", "au
 
 
 def clean_env():
+    # secrets.env-dəki adlar da çıxarılır: deploy onları özü fayldan oxuyur, mühitə export etmir.
+    drop = PM2_KEYS | set(load_secrets())
     return {k: v for k, v in os.environ.items()
-            if k not in PM2_KEYS and not k.startswith(("NODE_CHANNEL", "pm_"))}
+            if k not in drop and not k.startswith(("NODE_CHANNEL", "pm_"))}
 
 
 class Handler(BaseHTTPRequestHandler):

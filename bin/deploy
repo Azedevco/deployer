@@ -27,7 +27,25 @@ ensure_node() {
     | tar -xJ -C "$ROOT/cache" && mv "$ROOT/cache/node-v$NODE_VERSION-linux-x64" "$ROOT/cache/node-v$NODE_VERSION"
 }
 # Gizli dəyərlər (Cloudflare token, GitHub token, Telegram) — git-ə düşmür.
-[ -f "$ROOT/secrets.env" ] && set -a && . "$ROOT/secrets.env" && set +a
+# EXPORT EDİLMİR: yalnız bu shell-in dəyişənləridir. Export olunsaydı, layihə prosesləri (pm2 start,
+# docker compose) onları miras alırdı — boş TELEGRAM_BOT_TOKEN Bordaz-ın .env-dəki dəyərini əzib API-ni
+# yıxmışdı (2026-11-19). Lazım olan əmrə açıq ötürülür: CLOUDFLARE_API_TOKEN=... wrangler.
+if [ -f "$ROOT/secrets.env" ]; then
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+    unset "$k"                       # mühitdən gəlmiş eyni adlı export-u da sil
+    v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+    printf -v "$k" '%s' "$v"
+  done < "$ROOT/secrets.env"
+fi
+# Cloudflare Pages-ə yükləmə: token yalnız wrangler prosesinə verilir.
+pages_deploy() { # <qovluq> <pages-layihəsi>
+  : "${CLOUDFLARE_API_TOKEN:?secrets.env-də CLOUDFLARE_API_TOKEN yoxdur}"
+  local dir; dir=$(cd "$1" && pwd)
+  (cd /tmp && CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-}" \
+    bunx wrangler@4 pages deploy "$dir" --project-name="$2" --branch=main \
+      --commit-hash="$(git rev-parse HEAD)" --commit-dirty=true)
+}
 
 die() { echo "deploy: $*" >&2; exit 2; }
 log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
