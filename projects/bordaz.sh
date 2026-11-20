@@ -11,6 +11,7 @@ UPLOADS=$DIR/packages/api/uploads                        # istifadəçilərin y�
 # ona görə .env iş qovluğunda sıfırdan yazılır (canlı .env kopyalanmır) və DATABASE_URL açıq verilir.
 TEST_DB_PORT=55432
 TEST_DB_NAME=bordaz-check-db
+TEST_API_PORT=55433
 
 test_db_up() {
   docker rm -f "$TEST_DB_NAME" >/dev/null 2>&1 || true
@@ -28,8 +29,9 @@ check() {
 
   local url="postgres://bordaz:check@127.0.0.1:$TEST_DB_PORT/bordaz_test"
   # Testlərin oxuduğu .env (--env-file=../../.env): yalnız test bazası, poçt/ödəniş/bildiriş açarları yoxdur.
-  printf 'NODE_ENV=development\nDATABASE_URL=%s\nSITE_URL=http://localhost:4173\nAPI_ALLOWED_ORIGINS=http://localhost:4173\n' \
-    "$url" > .env
+  # API_PORT: e2e testləri src/index-i import edir, o da serveri qaldırır — :3001 canlı API-dir, başqa port lazımdır.
+  printf 'NODE_ENV=development\nDATABASE_URL=%s\nAPI_PORT=%s\nSITE_URL=http://localhost:4173\nAPI_ALLOWED_ORIGINS=http://localhost:4173\n' \
+    "$url" "$TEST_API_PORT" > .env
   # check öz subshell-ində (set -e) işləyir: EXIT uğurda da, yıxılanda da test bazasını silir.
   trap test_db_down EXIT
   test_db_up
