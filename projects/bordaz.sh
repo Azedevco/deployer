@@ -34,7 +34,8 @@ check() {
   trap test_db_down EXIT
   test_db_up
   (cd packages/db && DATABASE_URL="$url" bunx drizzle-kit push --force >/dev/null && DATABASE_URL="$url" bun src/seed.ts >/dev/null)
-  DATABASE_URL="$url" bun run test
+  # --continue: bir paket yıxılsa da qalanları işləyir, logda bütün yıxılan testlər görünür (check yenə yıxılır).
+  DATABASE_URL="$url" bun run test --continue
 
   VITE_SITE_URL=https://bordaz.app VITE_API_URL=https://api.bordaz.app bun run --cwd apps/web build
 }
