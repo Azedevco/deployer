@@ -19,6 +19,8 @@ GITHUB_TOKEN=
 # Telegram bildirişi (istəyə görə):
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
+# Gecəlik nüsxələrin kənar kopyası (istəyə görə, rclone hədəfi; məs. gdrive:AzedevBackups):
+BACKUP_RCLONE_REMOTE=
 S
   echo "secrets.env yaradıldı (WEBHOOK_SECRET generasiya olundu)"
 fi

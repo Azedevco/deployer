@@ -2,6 +2,7 @@
 DIR=/home/azedev/Projects/EduTech
 REPO=Azedevco/EduTech
 BRANCH=main
+DB_CONTAINER=edutech_postgres; DB_USER=edutech_user; DB_NAME=edutech_db   # nüsxə üçün (videolar S3-dədir)
 
 check() {
   bun install --frozen-lockfile
@@ -17,6 +18,8 @@ release() {
   # migrate servisi əvvəl işləyir; web yalnız o uğurlu olanda qalxır. .env və override git-də deyil.
   docker compose up -d --build
   docker image prune -f >/dev/null || true
+  # Build keşi hər deployda böyüyür (2026-11-20: 34 GB). Son bir həftədə işlənməyən qatlar silinir.
+  docker builder prune -f --filter until=168h >/dev/null || true
 }
 
 health() {

@@ -3,6 +3,8 @@
 DIR=/home/azedev/Projects/TalentAI/TalentAI-Backend
 REPO=Azedevco/TalentAI-Backend
 BRANCH=main
+DB_CONTAINER=talentai-backend-postgres-1; DB_USER=talentai; DB_NAME=talentai   # nüsxə üçün
+UPLOADS=$DIR/uploads                                                           # yüklənmiş CV-lər (git-də yoxdur)
 
 check() {
   uv sync --frozen --group dev

@@ -6,6 +6,7 @@
 #   deploy <layihə> --rollback             son uğurlu deploydan əvvəlkinə qayıdır
 #   deploy status                          hər layihənin son nəticəsi
 #   deploy logs <layihə> [N]               son logun sonu (default 80 sətir)
+#   deploy backup                          bütün bazaların və yüklənmiş faylların nüsxəsi (gecəlik cron)
 #   deploy list                            konfiqurasiya olunmuş layihələr
 #
 # Axın: kilid → fetch → ayrıca iş qovluğunda check (test/lint/build) → canlı qovluqda release
@@ -86,6 +87,69 @@ notify() { # mətn
     --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$1" || true
 }
 
+# --- DB nüsxələri ---
+# Layihə faylı DB_CONTAINER / DB_USER / DB_NAME (postgres konteyneri) və istəyə görə UPLOADS (diskdəki fayllar)
+# təyin edirsə: hər release-dən əvvəl baza nüsxəsi alınır, `deploy backup` isə gecəlik tam nüsxə götürür.
+BACKUPS="${BACKUP_DIR:-$HOME/backups}"
+BACKUP_KEEP_DAYS="${BACKUP_KEEP_DAYS:-14}"   # gecəlik nüsxələr
+PREDEPLOY_KEEP=20                            # hər layihə üçün release-qabağı nüsxələr
+
+dump_db() { # <çıxış faylı>
+  local out="$1" tmp="$1.tmp"
+  # pipefail: pg_dump yıxılsa boru da yıxılır. Sonluq sətri yarımçıq nüsxəni tutur.
+  if docker exec "$DB_CONTAINER" pg_dump -U "$DB_USER" "$DB_NAME" | gzip > "$tmp" \
+     && [ "$(zcat "$tmp" | tail -n 8 | grep -c 'PostgreSQL database dump complete')" = 1 ]; then
+    mv "$tmp" "$out"
+  else
+    rm -f "$tmp"; echo "DB nüsxəsi alınmadı: $DB_CONTAINER/$DB_NAME"; return 1
+  fi
+}
+
+# Release-dən əvvəl (miqrasiyalar geri qaytarılmır). Alınmasa release başlamır. Fayl adındakı commit —
+# nüsxə alınan anda canlıda olan (köhnə) commit-dir.
+db_backup() {
+  [ -n "${DB_CONTAINER:-}" ] || return 0
+  local out
+  out="$BACKUPS/$name-predeploy-$(date '+%Y%m%d-%H%M%S')-$(git rev-parse --short HEAD).sql.gz"
+  ( umask 077; mkdir -p "$BACKUPS"; dump_db "$out" )
+  ls -1t "$BACKUPS/$name-predeploy-"*.sql.gz 2>/dev/null | tail -n +$((PREDEPLOY_KEEP + 1)) | xargs -r rm -f || true
+  echo "DB nüsxəsi: $out ($(du -h "$out" | cut -f1))"
+}
+
+# Gecəlik: bütün layihələrin bazası + UPLOADS → $BACKUPS/nightly/<tarix>/. Cron-u projects/deployer.sh qoyur.
+# secrets.env-də BACKUP_RCLONE_REMOTE (məs. gdrive:AzedevBackups) varsa, həmin günün qovluğu ora da kopyalanır.
+cmd_backup() {
+  local day out n failed=""
+  day=$(date +%F); out="$BACKUPS/nightly/$day"
+  umask 077; mkdir -p "$out"
+  for n in $(cmd_list); do
+    (
+      DIR=""; DB_CONTAINER=""; DB_USER=""; DB_NAME=""; UPLOADS=""
+      # shellcheck disable=SC1090
+      . "$PROJECTS/$n.sh"
+      rc=0
+      if [ -n "$DB_CONTAINER" ]; then dump_db "$out/$n.sql.gz" || rc=1; fi
+      if [ -n "$UPLOADS" ] && [ -d "$UPLOADS" ]; then
+        if tar -czf "$out/$n-uploads.tar.gz.tmp" -C "$(dirname "$UPLOADS")" "$(basename "$UPLOADS")"; then
+          mv "$out/$n-uploads.tar.gz.tmp" "$out/$n-uploads.tar.gz"
+        else
+          rm -f "$out/$n-uploads.tar.gz.tmp"; echo "fayl nüsxəsi alınmadı: $UPLOADS"; rc=1
+        fi
+      fi
+      exit "$rc"
+    ) || failed="$failed $n"
+  done
+  find "$BACKUPS/nightly" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' -mtime +"$BACKUP_KEEP_DAYS" \
+    -exec rm -rf {} +
+  if [ -n "${BACKUP_RCLONE_REMOTE:-}" ]; then
+    rclone copy "$out" "$BACKUP_RCLONE_REMOTE/$day" --transfers 2 || failed="$failed kənar-kopya"
+  fi
+  if [ -n "$failed" ]; then
+    log "NÜSXƏ YIXILDI:$failed"; notify "❌ gecəlik nüsxə yıxıldı:$failed (log: $LOGS/backup.log)"; return 1
+  fi
+  log "nüsxə hazırdır: $out ($(du -sh "$out" | cut -f1))"
+}
+
 save_state() { # result sha
   printf 'result=%s\nsha=%s\nwhen=%q\nlogfile=%q\n' "$1" "$2" "$(date '+%F %T')" "$logfile" > "$STATE/$name.last"
   echo "$(date '+%F %T') $1 $2" >> "$STATE/$name.history"
@@ -157,6 +221,10 @@ run_deploy() {
     W="$DIR"
   fi
 
+  # Canlıya toxunmazdan əvvəl: baza hələ köhnə commit-in sxemindədir.
+  phase "$DIR" db_backup; rc=$?
+  [ "$rc" = 0 ] || { log "DB NÜSXƏSİ ALINMADI — canlıya toxunulmadı"; return 1; }
+
   log "── release (canlı: $DIR)"
   git -C "$DIR" reset -q --hard "$target"
   phase "$DIR" release_and_health; rc=$?
@@ -182,10 +250,11 @@ main() {
     list) cmd_list; exit ;;
     status) cmd_status; exit ;;
     logs) shift; cmd_logs "$@"; exit ;;
+    backup) cmd_backup; exit ;;
   esac
   name="$1"; shift
   conf="$PROJECTS/$name.sh"; [ -f "$conf" ] || die "naməlum layihə: $name ($(cmd_list | tr '\n' ' '))"
-  DIR=""; REPO=""
+  DIR=""; REPO=""; DB_CONTAINER=""; DB_USER=""; DB_NAME=""; UPLOADS=""
   # shellcheck disable=SC1090
   . "$conf"
   [ -n "$DIR" ] || die "$conf: DIR təyin olunmayıb"
@@ -199,6 +268,8 @@ main() {
       *) die "naməlum arqument: $1" ;;
     esac; shift
   done
+  # SKIP_CHECK check mərhələsini ötürür: --check-only ilə birlikdə release-ə keçərdi.
+  [ "$mode" = check ] && [ -n "${SKIP_CHECK:-}" ] && die "--check-only SKIP_CHECK ilə işləmir"
 
   mkdir -p "$LOGS/$name"
   logfile="$LOGS/$name/$(date '+%Y%m%d-%H%M%S').log"
@@ -210,7 +281,10 @@ main() {
   sleep 0.2   # tee bitsin
   dur=$(( $(date +%s) - started ))s
   if [ "$rc" = 0 ]; then
-    if [ -z "${SKIPPED:-}${CHECKONLY:-}" ] && [ -n "${target:-}" ] && [ "$target" != "${prev:-}" ] || [ -n "${FORCE:-}${ref}" ] || [ "$mode" = rollback ]; then
+    # Yalnız canlı həqiqətən dəyişəndə yazılır: --check-only və ötürülmüş commit .ok siyahısına (rollback
+    # hədəfləri) düşməməlidir, --ref / FORCE ilə belə.
+    if [ -z "${SKIPPED:-}${CHECKONLY:-}" ] && [ -n "${target:-}" ] \
+       && { [ "$target" != "${prev:-}" ] || [ -n "${FORCE:-}${ref}" ] || [ "$mode" = rollback ]; }; then
       save_state ok "$target"; gh_status success "deploy oldu ($dur)"
       notify "✅ $name ${mode} ${target:0:8} ($dur)"
     fi
