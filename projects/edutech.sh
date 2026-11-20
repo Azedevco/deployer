@@ -18,8 +18,9 @@ release() {
   # migrate servisi əvvəl işləyir; web yalnız o uğurlu olanda qalxır. .env və override git-də deyil.
   docker compose up -d --build
   docker image prune -f >/dev/null || true
-  # Build keşi hər deployda böyüyür (2026-11-20: 34 GB). Son bir həftədə işlənməyən qatlar silinir.
-  docker builder prune -f --filter until=168h >/dev/null || true
+  # Build keşi hər deployda böyüyür (5 günə 34 GB). Yaş filtri kömək etmir (hamısı təzədir), ona görə ölçü
+  # həddi: ən son işlənən 5 GB qalır, build-lər keşdən istifadə etməyə davam edir.
+  docker builder prune -f --keep-storage 5GB >/dev/null || true
 }
 
 health() {
