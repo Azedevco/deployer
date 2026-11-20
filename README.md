@@ -25,13 +25,23 @@ deploy <ad> --check-only     yalnız test/build, canlıya toxunmur
 deploy <ad> --rollback        əvvəlki uğurlu deploya qayıt
 deploy logs <ad> [N]          son log
 SKIP_CHECK=1 deploy <ad>      testsiz (yalnız təcili hal)
+deploy backup                 bütün bazaların və yüklənmiş faylların nüsxəsi (gecəlik cron bunu işlədir)
 ```
+
+## Nüsxələr (`~/backups`)
+
+Layihə faylında `DB_CONTAINER` / `DB_USER` / `DB_NAME` (postgres konteyneri) və istəyə görə `UPLOADS` (diskdəki fayllar) varsa:
+- **Hər release-dən əvvəl** baza nüsxəsi: `<ad>-predeploy-<vaxt>-<commit>.sql.gz` (hər layihədən son 20-si qalır). Nüsxə alınmasa release başlamır.
+- **Hər gecə 02:40** (`deploy backup`, cron-u `projects/deployer.sh` qoyur): `nightly/<tarix>/<ad>.sql.gz` və `<ad>-uploads.tar.gz`, 14 gün saxlanılır. Yıxılsa Telegram-a yazır; log `logs/backup.log`.
+- Nüsxələr serverin öz diskindədir. Kənar kopya üçün `secrets.env`-ə `BACKUP_RCLONE_REMOTE=<rclone hədəfi>` yaz (məs. `gdrive:AzedevBackups`) — hər gecənin qovluğu ora da kopyalanır.
+- Bərpa: `zcat <fayl>.sql.gz | docker exec -i <konteyner> psql -U <istifadəçi> <baza>` (əvvəl boş bazada yoxla).
 
 ## Yeni layihə əlavə etmək
 
 1. `projects/<ad>.sh` yarat (nümunə: `projects/edutech.sh`):
    - `DIR` — serverdəki canlı checkout, `REPO` — `Org/Repo` (webhook bununla tanıyır), `BRANCH`.
    - `check` / `release` / `health` / `publish` — lazım olanlar. Hər biri `set -e` ilə işləyir.
+   - Bazası varsa `DB_CONTAINER` / `DB_USER` / `DB_NAME`, diskdə faylı varsa `UPLOADS` — nüsxələrə düşsün.
 2. PR → `main`-ə merge. Server özünü yeniləyir (bu repo da `projects/deployer.sh` ilə deploy olunur).
 3. Layihə reposuna webhook: URL `https://deploy.azedev.com/hook`, content type `application/json`, secret serverdəki `~/deployer/secrets.env`-dəki `WEBHOOK_SECRET`, event: yalnız `push`.
 4. İşlədiyini gördükdən sonra layihənin `.github/workflows/deploy.yml`-ini sil.

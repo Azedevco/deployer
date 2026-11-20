@@ -106,11 +106,12 @@ class Handler(BaseHTTPRequestHandler):
         if not name:
             return self.reply(202, f"no project for {repo}@{branch}")
 
-        logf = open(ROOT / "logs" / "webhook-spawn.log", "ab")
         # setsid -f: deploy webhook-un uşağı olmur (init-ə keçir). Webhook dərhal cavab verir
         # (GitHub 10 s gözləyir), pm2 restart deploy-webhook isə gedən deployu öldürmür.
-        subprocess.Popen(["setsid", "-f", str(ROOT / "bin" / "deploy"), name], stdin=subprocess.DEVNULL,
-                         stdout=logf, stderr=logf, env=clean_env())
+        # with: uşaq log faylını miras alır, webhook öz nüsxəsini bağlayır (hər push bir fd sızdırırdı).
+        with open(ROOT / "logs" / "webhook-spawn.log", "ab") as logf:
+            subprocess.Popen(["setsid", "-f", str(ROOT / "bin" / "deploy"), name], stdin=subprocess.DEVNULL,
+                             stdout=logf, stderr=logf, env=clean_env())
         self.log_message("deploy %s başladı (%s %s)", name, repo, (p.get("after") or "")[:8])
         return self.reply(202, f"deploy {name} started")
 

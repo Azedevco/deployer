@@ -3,6 +3,8 @@ DIR=/home/azedev/Projects/bordaz
 REPO=Azedevco/bordaz
 BRANCH=main
 KEPT=$HOME/deployer/cache/bordaz-web-assets
+DB_CONTAINER=bordaz-db; DB_USER=bordaz; DB_NAME=bordaz   # nüsxə üçün
+UPLOADS=$DIR/packages/api/uploads                        # istifadəçilərin yüklədiyi fayllar (git-də yoxdur)
 
 check() {
   bun install --frozen-lockfile
