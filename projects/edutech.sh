@@ -15,8 +15,12 @@ check() {
 }
 
 release() {
-  # migrate servisi əvvəl işləyir; web yalnız o uğurlu olanda qalxır. .env və override git-də deyil.
-  docker compose up -d --build
+  # .env və override git-də deyil. Ardıcıllıq: build → miqrasiya → web. `up` web konteynerini migrate-dən
+  # ƏVVƏL silir (2026-11-19 logu), ona görə miqrasiya ayrıca, köhnə web hələ işləyərkən gedir: yıxılsa sayt
+  # köhnə kodla açıq qalır və release burada dayanır. `up` içindəki ikinci migrate tətbiq ediləcək heç nə tapmır.
+  docker compose build
+  docker compose run --rm migrate
+  docker compose up -d
   docker image prune -f >/dev/null || true
   # Build keşi hər deployda böyüyür (5 günə 34 GB). Yaş filtri kömək etmir (hamısı təzədir), ona görə ölçü
   # həddi: ən son işlənən 5 GB qalır, build-lər keşdən istifadə etməyə davam edir.
