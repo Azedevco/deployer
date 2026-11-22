@@ -53,4 +53,6 @@ git clone git@github-deployer:Azedevco/deployer.git ~/deployer && ~/deployer/boo
 ```
 Sonra `~/deployer/secrets.env`-i doldur və `nginx/deploy.azedev.com.conf`-u qoş (sudo + certbot, Cloudflare DNS).
 
+`secrets.env`-də `GITHUB_PACKAGES_TOKEN` (yalnız `read:packages`) — `@azedevco/*` paketləri üçün; yalnız `bun`/`bunx`/`docker compose build` əmrlərinə ötürülür.
+
 **Gizli məlumat bu repoya yazılmır** — token-lər yalnız serverdəki `secrets.env`-dədir (600).
