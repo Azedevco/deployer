@@ -39,6 +39,13 @@ if [ -f "$ROOT/secrets.env" ]; then
     printf -v "$k" '%s' "$v"
   done < "$ROOT/secrets.env"
 fi
+# @azedevco/* paketləri (GitHub Packages): token yalnız paket yükləyən əmrlərə verilir — export edilmir ki,
+# pm2/compose ilə qalxan layihə prosesləri miras almasın. Layihələrin bunfig.toml/.npmrc-si $GITHUB_PACKAGES_TOKEN oxuyur;
+# EduTech docker build-i onu BuildKit secret kimi alır (compose build.secrets → environment).
+bun()    { GITHUB_PACKAGES_TOKEN="${GITHUB_PACKAGES_TOKEN:-}" command bun "$@"; }
+bunx()   { GITHUB_PACKAGES_TOKEN="${GITHUB_PACKAGES_TOKEN:-}" command bunx "$@"; }
+docker() { if [ "${1:-}" = compose ] && [ "${2:-}" = build ]; then GITHUB_PACKAGES_TOKEN="${GITHUB_PACKAGES_TOKEN:-}" command docker "$@"; else command docker "$@"; fi; }
+
 # Cloudflare Pages-ə yükləmə: token yalnız wrangler prosesinə verilir.
 pages_deploy() { # <qovluq> <pages-layihəsi>
   : "${CLOUDFLARE_API_TOKEN:?secrets.env-də CLOUDFLARE_API_TOKEN yoxdur}"
