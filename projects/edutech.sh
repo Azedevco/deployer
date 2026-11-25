@@ -18,6 +18,8 @@ release() {
   # .env və override git-də deyil. Ardıcıllıq: build → miqrasiya → web. `up` web konteynerini migrate-dən
   # ƏVVƏL silir (2026-11-19 logu), ona görə miqrasiya ayrıca, köhnə web hələ işləyərkən gedir: yıxılsa sayt
   # köhnə kodla açıq qalır və release burada dayanır. `up` içindəki ikinci migrate tətbiq ediləcək heç nə tapmır.
+  # /api/health "commit" göstərsin (Dockerfile ARG GIT_COMMIT, compose build.args); verilməsə "unknown" olur
+  export GIT_COMMIT; GIT_COMMIT=$(git rev-parse --short HEAD)
   docker compose build
   docker compose run --rm migrate
   docker compose up -d
