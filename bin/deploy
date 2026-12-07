@@ -180,6 +180,13 @@ release_and_health() { release; log "── health"; health; }
 # there (inside the subshell too). Always: phase ...; rc=$?
 phase() { ( set -e; cd "$1"; "$2" ); }
 
+# git in the work tree, where the last check's code ran: no hook, fsmonitor, pager or filter it may have planted
+# in .git runs as this user. (Mounting .git read-only into a test container closes the rest.)
+wgit() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c core.sshCommand=ssh \
+    -c protocol.ext.allow=never -C "$@"
+}
+
 # A separate checkout for the check, so live is never touched by tests or builds.
 prepare_work() {
   local w="$WORK/$name"
@@ -187,8 +194,8 @@ prepare_work() {
     rm -rf "$w"; git clone -q --shared "$DIR" "$w" || return 1
     git -C "$w" remote set-url origin "$(git -C "$DIR" remote get-url origin)"
   fi
-  git -C "$w" fetch -q origin "$target" 2>/dev/null || git -C "$w" fetch -q origin || return 1
-  git -C "$w" checkout -q --force "$target" && git -C "$w" clean -qfdx -e node_modules -e .venv || return 1
+  wgit "$w" fetch -q origin "$target" 2>/dev/null || wgit "$w" fetch -q origin || return 1
+  wgit "$w" checkout -q --force "$target" && wgit "$w" clean -qfdx -e node_modules -e .venv || return 1
   # The live .env is NOT copied: checks run in a clean environment, like a hosted CI.
   echo "$w"
 }
