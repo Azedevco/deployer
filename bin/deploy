@@ -1,54 +1,57 @@
 #!/usr/bin/env bash
-# deploy — AzeDev serverində layihələri GitHub Actions-sız deploy edir.
+# deploy — push-to-deploy for a single server, without a hosted CI.
 #
-#   deploy <layihə> [--ref <sha|branch>]   origin/<BRANCH> (və ya verilən ref) deploy olunur
-#   deploy <layihə> --check-only           yalnız check (canlıya toxunmur)
-#   deploy <layihə> --rollback             son uğurlu deploydan əvvəlkinə qayıdır
-#   deploy status                          hər layihənin son nəticəsi
-#   deploy logs <layihə> [N]               son logun sonu (default 80 sətir)
-#   deploy backup                          bütün bazaların və yüklənmiş faylların nüsxəsi (gecəlik cron)
-#   deploy list                            konfiqurasiya olunmuş layihələr
+#   deploy <project> [--ref <sha|branch>]   deploy origin/<BRANCH> (or the given ref)
+#   deploy <project> --check-only           run only the check phase (live is untouched)
+#   deploy <project> --rollback             go back to the last good deploy before the current one
+#   deploy status                           the last result of every project
+#   deploy logs <project> [N]               tail of the newest log (default 80 lines)
+#   deploy backup                           dump every project's database and uploads (nightly cron)
+#   deploy list                             configured projects
 #
-# Axın: kilid → fetch → ayrıca iş qovluğunda check (test/lint/build) → canlı qovluqda release
-# → health. Check yıxılsa canlıya toxunulmur. Release/health yıxılsa canlı qovluq əvvəlki
-# commit-ə qaytarılır və release yenidən işlədilir (DB miqrasiyaları geri qaytarılmır).
+# Flow: lock → fetch → check (lint/test/build) in a separate work tree → release in the live tree
+# → health → publish. A failed check never touches live. A failed release/health resets the live tree
+# to the previous commit and releases it again (database migrations are not rolled back).
 set -uo pipefail
 
 ROOT="${DEPLOYER_ROOT:-$HOME/deployer}"
-PROJECTS="$ROOT/projects"; STATE="$ROOT/state"; LOGS="$ROOT/logs"; WORK="$ROOT/work"; RUN="$ROOT/run"
+CONFIG="${DEPLOYER_CONFIG:-$ROOT/config}"
+PROJECTS="$CONFIG/projects"; STATE="$ROOT/state"; LOGS="$ROOT/logs"; WORK="$ROOT/work"; RUN="$ROOT/run"
 mkdir -p "$STATE" "$LOGS" "$WORK" "$RUN"
-# Node 24 deployer-in özünündür (CI ilə eyni; oxlint.config.ts Node 22-də yüklənmir). Sistem node-una toxunmur.
-NODE_VERSION=24.11.1
-# pm2-dən miras qalan IPC dəyişəni bun/node-u yıxır (posix_spawn EBADF) — həmişə sil.
+# An IPC variable inherited from pm2 breaks bun/node children (posix_spawn EBADF): always drop it.
 unset NODE_CHANNEL_FD NODE_CHANNEL_SERIALIZATION_MODE NODE_APP_INSTANCE
-export PATH="$ROOT/cache/node-v$NODE_VERSION/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"
-ensure_node() {
-  [ -x "$ROOT/cache/node-v$NODE_VERSION/bin/node" ] && return 0
-  mkdir -p "$ROOT/cache" && curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" \
-    | tar -xJ -C "$ROOT/cache" && mv "$ROOT/cache/node-v$NODE_VERSION-linux-x64" "$ROOT/cache/node-v$NODE_VERSION"
-}
-# Gizli dəyərlər (Cloudflare token, GitHub token, Telegram) — git-ə düşmür.
-# EXPORT EDİLMİR: yalnız bu shell-in dəyişənləridir. Export olunsaydı, layihə prosesləri (pm2 start,
-# docker compose) onları miras alırdı — boş TELEGRAM_BOT_TOKEN Bordaz-ın .env-dəki dəyərini əzib API-ni
-# yıxmışdı (2026-11-19). Lazım olan əmrə açıq ötürülür: CLOUDFLARE_API_TOKEN=... wrangler.
-if [ -f "$ROOT/secrets.env" ]; then
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+
+# Secrets (tokens for GitHub, Cloudflare, Telegram, ...) live in $CONFIG/secrets.env, never in git.
+# They are NOT exported: they are variables of this shell only. Exported, every project process started
+# from here (pm2, docker compose) would inherit them and an empty one could override the project's own
+# .env. Pass one to the command that needs it explicitly: FOO="$FOO" some-command.
+SECRETS="$CONFIG/secrets.env"
+[ -f "$SECRETS" ] || SECRETS="$ROOT/secrets.env"   # the pre-config/ location
+if [ -f "$SECRETS" ]; then
   while IFS='=' read -r k v; do
     [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
-    unset "$k"                       # mühitdən gəlmiş eyni adlı export-u da sil
+    unset "$k"                       # also drop an exported variable of the same name
     v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
     printf -v "$k" '%s' "$v"
-  done < "$ROOT/secrets.env"
+  done < "$SECRETS"
 fi
-# @azedevco/* paketləri (GitHub Packages): token yalnız paket yükləyən əmrlərə verilir — export edilmir ki,
-# pm2/compose ilə qalxan layihə prosesləri miras almasın. Layihələrin bunfig.toml/.npmrc-si $GITHUB_PACKAGES_TOKEN oxuyur;
-# EduTech docker build-i onu BuildKit secret kimi alır (compose build.secrets → environment).
-bun()    { GITHUB_PACKAGES_TOKEN="${GITHUB_PACKAGES_TOKEN:-}" command bun "$@"; }
-bunx()   { GITHUB_PACKAGES_TOKEN="${GITHUB_PACKAGES_TOKEN:-}" command bunx "$@"; }
-docker() { if [ "${1:-}" = compose ] && [ "${2:-}" = build ]; then GITHUB_PACKAGES_TOKEN="${GITHUB_PACKAGES_TOKEN:-}" command docker "$@"; else command docker "$@"; fi; }
 
-# Cloudflare Pages-ə yükləmə: token yalnız wrangler prosesinə verilir.
-pages_deploy() { # <qovluq> <pages-layihəsi>
-  : "${CLOUDFLARE_API_TOKEN:?secrets.env-də CLOUDFLARE_API_TOKEN yoxdur}"
+# Optional pinned Node.js, private to the deployer (the system's node is untouched): set NODE_VERSION
+# in secrets.env or in a project file. Fetched once into $ROOT/cache.
+ensure_node() {
+  [ -n "${NODE_VERSION:-}" ] || return 0
+  local d="$ROOT/cache/node-v$NODE_VERSION"
+  if [ ! -x "$d/bin/node" ]; then
+    mkdir -p "$ROOT/cache" && curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" \
+      | tar -xJ -C "$ROOT/cache" && mv "$ROOT/cache/node-v$NODE_VERSION-linux-x64" "$d" || return 1
+  fi
+  export PATH="$d/bin:$PATH"
+}
+
+# Cloudflare Pages upload helper for publish(): the token reaches only the wrangler process.
+pages_deploy() { # <dir> <pages-project>
+  : "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is not set in secrets.env}"
   local dir; dir=$(cd "$1" && pwd)
   (cd /tmp && CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-}" \
     bunx wrangler@4 pages deploy "$dir" --project-name="$2" --branch=main \
@@ -58,10 +61,10 @@ pages_deploy() { # <qovluq> <pages-layihəsi>
 die() { echo "deploy: $*" >&2; exit 2; }
 log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
 
-cmd_list() { for f in "$PROJECTS"/*.sh; do basename "$f" .sh; done; }
+cmd_list() { for f in "$PROJECTS"/*.sh; do [ -e "$f" ] && basename "$f" .sh; done; }
 
 cmd_status() {
-  printf '%-20s %-8s %-9s %-20s %s\n' LAYİHƏ NƏTİCƏ COMMIT VAXT LOG
+  printf '%-20s %-8s %-9s %-20s %s\n' PROJECT RESULT COMMIT WHEN LOG
   for name in $(cmd_list); do
     f="$STATE/$name.last"
     if [ -f "$f" ]; then
@@ -74,57 +77,57 @@ cmd_status() {
 }
 
 cmd_logs() {
-  [ -n "${1:-}" ] || die "istifadə: deploy logs <layihə> [N]"
+  [ -n "${1:-}" ] || die "usage: deploy logs <project> [N]"
   f=$(ls -1t "$LOGS/$1"/*.log 2>/dev/null | head -1) || true
-  [ -n "$f" ] || die "$1 üçün log yoxdur"
+  [ -n "$f" ] || die "no logs for $1"
   echo "== $f"; tail -n "${2:-80}" "$f"
 }
 
-# GitHub commit statusu (Actions-dakı ✓/✗ kimi). GITHUB_TOKEN yoxdursa susur.
+# GitHub commit status (the ✓/✗ next to a commit). Silent without GITHUB_TOKEN.
 gh_status() { # state description
   [ -n "${GITHUB_TOKEN:-}" ] && [ -n "${REPO:-}" ] && [ -n "${target:-}" ] || return 0
   curl -fsS -o /dev/null -X POST -H "Authorization: Bearer $GITHUB_TOKEN" \
     -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/statuses/$target" \
-    -d "{\"state\":\"$1\",\"context\":\"deploy/azedev\",\"description\":\"$2\"}" || true
+    -d "{\"state\":\"$1\",\"context\":\"${STATUS_CONTEXT:-deploy}\",\"description\":\"$2\"}" || true
 }
 
-notify() { # mətn
+notify() { # text
   [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ] || return 0
   curl -fsS -o /dev/null "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
     --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$1" || true
 }
 
-# --- DB nüsxələri ---
-# Layihə faylı DB_CONTAINER / DB_USER / DB_NAME (postgres konteyneri) və istəyə görə UPLOADS (diskdəki fayllar)
-# təyin edirsə: hər release-dən əvvəl baza nüsxəsi alınır, `deploy backup` isə gecəlik tam nüsxə götürür.
+# --- Database backups ---
+# A project that sets DB_CONTAINER / DB_USER / DB_NAME (a postgres container), and optionally UPLOADS
+# (files on disk), gets a dump before every release and a full copy in the nightly `deploy backup`.
 BACKUPS="${BACKUP_DIR:-$HOME/backups}"
-BACKUP_KEEP_DAYS="${BACKUP_KEEP_DAYS:-14}"   # gecəlik nüsxələr
-PREDEPLOY_KEEP=20                            # hər layihə üçün release-qabağı nüsxələr
+BACKUP_KEEP_DAYS="${BACKUP_KEEP_DAYS:-14}"   # nightly copies
+PREDEPLOY_KEEP="${PREDEPLOY_KEEP:-20}"       # pre-release dumps per project
 
-dump_db() { # <çıxış faylı>
+dump_db() { # <output file>
   local out="$1" tmp="$1.tmp"
-  # pipefail: pg_dump yıxılsa boru da yıxılır. Sonluq sətri yarımçıq nüsxəni tutur.
+  # pipefail: a failing pg_dump fails the pipe. The trailer line catches a truncated dump.
   if docker exec "$DB_CONTAINER" pg_dump -U "$DB_USER" "$DB_NAME" | gzip > "$tmp" \
      && [ "$(zcat "$tmp" | tail -n 8 | grep -c 'PostgreSQL database dump complete')" = 1 ]; then
     mv "$tmp" "$out"
   else
-    rm -f "$tmp"; echo "DB nüsxəsi alınmadı: $DB_CONTAINER/$DB_NAME"; return 1
+    rm -f "$tmp"; echo "database dump failed: $DB_CONTAINER/$DB_NAME"; return 1
   fi
 }
 
-# Release-dən əvvəl (miqrasiyalar geri qaytarılmır). Alınmasa release başlamır. Fayl adındakı commit —
-# nüsxə alınan anda canlıda olan (köhnə) commit-dir.
+# Before a release (migrations are not rolled back). No dump, no release. The commit in the file name is
+# the one live when the dump was taken (the old one).
 db_backup() {
   [ -n "${DB_CONTAINER:-}" ] || return 0
   local out
   out="$BACKUPS/$name-predeploy-$(date '+%Y%m%d-%H%M%S')-$(git rev-parse --short HEAD).sql.gz"
   ( umask 077; mkdir -p "$BACKUPS"; dump_db "$out" )
   ls -1t "$BACKUPS/$name-predeploy-"*.sql.gz 2>/dev/null | tail -n +$((PREDEPLOY_KEEP + 1)) | xargs -r rm -f || true
-  echo "DB nüsxəsi: $out ($(du -h "$out" | cut -f1))"
+  echo "database dump: $out ($(du -h "$out" | cut -f1))"
 }
 
-# Gecəlik: bütün layihələrin bazası + UPLOADS → $BACKUPS/nightly/<tarix>/. Cron-u projects/deployer.sh qoyur.
-# secrets.env-də BACKUP_RCLONE_REMOTE (məs. gdrive:AzedevBackups) varsa, həmin günün qovluğu ora da kopyalanır.
+# Nightly: every project's database + UPLOADS → $BACKUPS/nightly/<date>/. With BACKUP_RCLONE_REMOTE in
+# secrets.env (e.g. gdrive:Backups) the day's folder is copied there too.
 cmd_backup() {
   local day out n failed=""
   day=$(date +%F); out="$BACKUPS/nightly/$day"
@@ -140,7 +143,7 @@ cmd_backup() {
         if tar -czf "$out/$n-uploads.tar.gz.tmp" -C "$(dirname "$UPLOADS")" "$(basename "$UPLOADS")"; then
           mv "$out/$n-uploads.tar.gz.tmp" "$out/$n-uploads.tar.gz"
         else
-          rm -f "$out/$n-uploads.tar.gz.tmp"; echo "fayl nüsxəsi alınmadı: $UPLOADS"; rc=1
+          rm -f "$out/$n-uploads.tar.gz.tmp"; echo "uploads copy failed: $UPLOADS"; rc=1
         fi
       fi
       exit "$rc"
@@ -149,12 +152,12 @@ cmd_backup() {
   find "$BACKUPS/nightly" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' -mtime +"$BACKUP_KEEP_DAYS" \
     -exec rm -rf {} +
   if [ -n "${BACKUP_RCLONE_REMOTE:-}" ]; then
-    rclone copy "$out" "$BACKUP_RCLONE_REMOTE/$day" --transfers 2 || failed="$failed kənar-kopya"
+    rclone copy "$out" "$BACKUP_RCLONE_REMOTE/$day" --transfers 2 || failed="$failed offsite"
   fi
   if [ -n "$failed" ]; then
-    log "NÜSXƏ YIXILDI:$failed"; notify "❌ gecəlik nüsxə yıxıldı:$failed (log: $LOGS/backup.log)"; return 1
+    log "BACKUP FAILED:$failed"; notify "❌ nightly backup failed:$failed (log: $LOGS/backup.log)"; return 1
   fi
-  log "nüsxə hazırdır: $out ($(du -sh "$out" | cut -f1))"
+  log "backup ready: $out ($(du -sh "$out" | cut -f1))"
 }
 
 save_state() { # result sha
@@ -163,21 +166,21 @@ save_state() { # result sha
   [ "$1" = ok ] && echo "$2" >> "$STATE/$name.ok"
 }
 
-# --- layihə hook-larının default-ları (projects/<ad>.sh əvəz edir) ---
+# --- Project hook defaults (a projects/<name>.sh overrides them) ---
 BRANCH=main
-check()   { :; }   # iş qovluğunda ($WORK/<ad>): install, lint, typecheck, test, build
-release() { :; }   # canlı qovluqda ($DIR): asılılıqlar, miqrasiya, restart
-health()  { :; }   # release-dən sonra: yeni kodun işlədiyini yoxla
-publish() { :; }   # health-dən sonra: statik web (Cloudflare Pages və s.), iş qovluğundan
+check()   { :; }   # in the work tree ($WORK/<name>): install, lint, typecheck, test, build
+release() { :; }   # in the live tree ($DIR): dependencies, migrations, restart
+health()  { :; }   # after release: is the new code serving?
+publish() { :; }   # after health, from the work tree: static sites (Cloudflare Pages, ...)
 
-# release və health eyni subshell-də: release-də təyin olunan dəyişənlər (köhnə PID-lər) health-ə çatır.
+# release and health share one subshell, so variables set in release (old PIDs, ...) reach health.
 release_and_health() { release; log "── health"; health; }
 
-# Mərhələ öz subshell-ində, set -e ilə. Çağıran onu ||/&& içində İŞLƏTMƏMƏLİDİR:
-# bash o kontekstdə set -e-ni (subshell daxilində də) söndürür. Həmişə: phase ...; rc=$?
+# A phase runs in its own subshell under set -e. Never call it inside ||/&&: bash turns set -e off
+# there (inside the subshell too). Always: phase ...; rc=$?
 phase() { ( set -e; cd "$1"; "$2" ); }
 
-# Yoxlama üçün ayrıca checkout: canlı qovluğa toxunmadan test/build.
+# A separate checkout for the check, so live is never touched by tests or builds.
 prepare_work() {
   local w="$WORK/$name"
   if [ ! -d "$w/.git" ]; then
@@ -186,85 +189,86 @@ prepare_work() {
   fi
   git -C "$w" fetch -q origin "$target" 2>/dev/null || git -C "$w" fetch -q origin || return 1
   git -C "$w" checkout -q --force "$target" && git -C "$w" clean -qfdx -e node_modules -e .venv || return 1
-  # Canlı .env KOPYALANMIR: testlər CI-dakı kimi təmiz mühitdə işləməlidir (production .env testləri pozur).
+  # The live .env is NOT copied: checks run in a clean environment, like a hosted CI.
   echo "$w"
 }
 
 run_deploy() {
   local mode="$1" ref="${2:-}"
   exec 9>"$RUN/$name.lock"
-  if ! flock -n 9; then log "başqa deploy gedir, gözlənilir..."; flock 9; fi
+  if ! flock -n 9; then log "another deploy is running, waiting..."; flock 9; fi
 
-  cd "$DIR" || die "$DIR yoxdur"
-  git fetch -q --prune origin || { log "git fetch alınmadı"; return 1; }
+  cd "$DIR" || die "$DIR does not exist"
+  git fetch -q --prune origin || { log "git fetch failed"; return 1; }
   prev=$(git rev-parse HEAD)
 
   if [ "$mode" = rollback ]; then
     target=$(grep -vx "$prev" "$STATE/$name.ok" 2>/dev/null | tail -1)
-    [ -n "$target" ] || { log "geri qayıtmaq üçün əvvəlki uğurlu deploy yoxdur"; return 1; }
+    [ -n "$target" ] || { log "no earlier good deploy to go back to"; return 1; }
     log "ROLLBACK $name: ${prev:0:8} → ${target:0:8}"
   else
     target=$(git rev-parse --verify -q "origin/${ref:-$BRANCH}^{commit}" || git rev-parse --verify -q "${ref}^{commit}") \
-      || { log "ref tapılmadı: ${ref:-origin/$BRANCH}"; return 1; }
+      || { log "ref not found: ${ref:-origin/$BRANCH}"; return 1; }
     if [ "$target" = "$prev" ] && [ -z "$ref" ] && [ -z "${FORCE:-}" ] && [ "$mode" != check ]; then
-      log "$name artıq ${target:0:8}-dədir, dəyişiklik yoxdur (FORCE=1 ilə məcburi)"; return 0
+      log "$name is already at ${target:0:8}, nothing to do (FORCE=1 to redeploy)"; return 0
     fi
     if [ -z "$ref" ] && [ -z "${FORCE:-}" ] && grep -qx "result=fail" "$STATE/$name.last" 2>/dev/null \
        && grep -qx "sha=$target" "$STATE/$name.last"; then
-      log "${target:0:8} artıq yıxılıb, təkrarlanmır (yeni push və ya FORCE=1 deploy $name)"; SKIPPED=1; return 0
+      log "${target:0:8} already failed, not retried (push again or FORCE=1 deploy $name)"; SKIPPED=1; return 0
     fi
     log "DEPLOY $name: ${prev:0:8} → ${target:0:8} ($(git log -1 --format=%s "$target"))"
   fi
-  [ "$mode" = check ] || gh_status pending "deploy gedir"
+  [ "$mode" = check ] || gh_status pending "deploying"
 
   local rc
+  ensure_node || { log "could not install node $NODE_VERSION"; return 1; }
   if [ "$mode" != rollback ] && [ -z "${SKIP_CHECK:-}" ]; then
-    log "── check (iş qovluğu, node $(ensure_node && node -v))"
-    W=$(prepare_work) || { log "iş qovluğu hazırlanmadı"; return 1; }
+    log "── check (work tree${NODE_VERSION:+, node $NODE_VERSION})"
+    W=$(prepare_work) || { log "could not prepare the work tree"; return 1; }
     phase "$W" check; rc=$?
-    [ "$rc" = 0 ] || { log "CHECK YIXILDI — canlıya toxunulmadı"; return 1; }
-    [ "$mode" = check ] && { log "check keçdi (--check-only, canlıya toxunulmadı)"; CHECKONLY=1; return 0; }
+    [ "$rc" = 0 ] || { log "CHECK FAILED — live untouched"; return 1; }
+    [ "$mode" = check ] && { log "check passed (--check-only, live untouched)"; CHECKONLY=1; return 0; }
   else
     W="$DIR"
   fi
 
-  # Canlıya toxunmazdan əvvəl: baza hələ köhnə commit-in sxemindədir.
+  # Before live changes: the database is still on the old commit's schema.
   phase "$DIR" db_backup; rc=$?
-  [ "$rc" = 0 ] || { log "DB NÜSXƏSİ ALINMADI — canlıya toxunulmadı"; return 1; }
+  [ "$rc" = 0 ] || { log "DATABASE DUMP FAILED — live untouched"; return 1; }
 
-  log "── release (canlı: $DIR)"
+  log "── release (live: $DIR)"
   git -C "$DIR" reset -q --hard "$target"
   phase "$DIR" release_and_health; rc=$?
   if [ "$rc" = 0 ]; then
     if [ "$mode" != rollback ]; then
       log "── publish"
       phase "$W" publish; rc=$?
-      [ "$rc" = 0 ] || { log "PUBLISH YIXILDI (server tərəfi yenidir)"; return 1; }
+      [ "$rc" = 0 ] || { log "PUBLISH FAILED (the server side is new)"; return 1; }
     fi
     return 0
   fi
 
-  log "RELEASE/HEALTH YIXILDI — ${prev:0:8}-ə qaytarılır (DB miqrasiyaları geri qaytarılmır)"
+  log "RELEASE/HEALTH FAILED — resetting to ${prev:0:8} (database migrations are not rolled back)"
   git -C "$DIR" reset -q --hard "$prev"
   phase "$DIR" release_and_health; rc=$?
-  if [ "$rc" = 0 ]; then log "köhnə versiya bərpa olundu"; else log "DİQQƏT: köhnə versiya da qalxmadı, əl ilə bax!"; fi
+  if [ "$rc" = 0 ]; then log "previous version restored"; else log "WARNING: the previous version did not come up either, look by hand!"; fi
   return 1
 }
 
 main() {
   case "${1:-}" in
-    ""|-h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    ""|-h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     list) cmd_list; exit ;;
     status) cmd_status; exit ;;
     logs) shift; cmd_logs "$@"; exit ;;
     backup) cmd_backup; exit ;;
   esac
   name="$1"; shift
-  conf="$PROJECTS/$name.sh"; [ -f "$conf" ] || die "naməlum layihə: $name ($(cmd_list | tr '\n' ' '))"
+  conf="$PROJECTS/$name.sh"; [ -f "$conf" ] || die "unknown project: $name ($(cmd_list | tr '\n' ' '))"
   DIR=""; REPO=""; DB_CONTAINER=""; DB_USER=""; DB_NAME=""; UPLOADS=""
   # shellcheck disable=SC1090
   . "$conf"
-  [ -n "$DIR" ] || die "$conf: DIR təyin olunmayıb"
+  [ -n "$DIR" ] || die "$conf: DIR is not set"
 
   local mode=deploy ref=""
   while [ $# -gt 0 ]; do
@@ -272,35 +276,35 @@ main() {
       --rollback) mode=rollback ;;
       --check-only) mode=check ;;
       --ref) ref="${2:-}"; shift ;;
-      *) die "naməlum arqument: $1" ;;
+      *) die "unknown argument: $1" ;;
     esac; shift
   done
-  # SKIP_CHECK check mərhələsini ötürür: --check-only ilə birlikdə release-ə keçərdi.
-  [ "$mode" = check ] && [ -n "${SKIP_CHECK:-}" ] && die "--check-only SKIP_CHECK ilə işləmir"
+  # SKIP_CHECK skips the check phase: with --check-only it would go on to release.
+  [ "$mode" = check ] && [ -n "${SKIP_CHECK:-}" ] && die "--check-only does not work with SKIP_CHECK"
 
   mkdir -p "$LOGS/$name"
   logfile="$LOGS/$name/$(date '+%Y%m%d-%H%M%S').log"
-  ls -1t "$LOGS/$name"/*.log 2>/dev/null | tail -n +51 | xargs -r rm -f   # son 50 log qalır
+  ls -1t "$LOGS/$name"/*.log 2>/dev/null | tail -n +51 | xargs -r rm -f   # keep the newest 50 logs
   started=$(date +%s)
 
   run_deploy "$mode" "$ref" > >(tee -a "$logfile") 2>&1
   rc=$?
-  sleep 0.2   # tee bitsin
+  sleep 0.2   # let tee finish
   dur=$(( $(date +%s) - started ))s
   if [ "$rc" = 0 ]; then
-    # Yalnız canlı həqiqətən dəyişəndə yazılır: --check-only və ötürülmüş commit .ok siyahısına (rollback
-    # hədəfləri) düşməməlidir, --ref / FORCE ilə belə.
+    # Recorded only when live really changed: --check-only and skipped commits must not become
+    # rollback targets (.ok), even with --ref / FORCE.
     if [ -z "${SKIPPED:-}${CHECKONLY:-}" ] && [ -n "${target:-}" ] \
        && { [ "$target" != "${prev:-}" ] || [ -n "${FORCE:-}${ref}" ] || [ "$mode" = rollback ]; }; then
-      save_state ok "$target"; gh_status success "deploy oldu ($dur)"
+      save_state ok "$target"; gh_status success "deployed ($dur)"
       notify "✅ $name ${mode} ${target:0:8} ($dur)"
     fi
-    log "UĞURLU ($dur)" | tee -a "$logfile"
+    log "OK ($dur)" | tee -a "$logfile"
   else
     [ -n "${target:-}" ] && [ "$mode" != check ] && save_state fail "$target"
-    [ "$mode" = check ] || gh_status failure "deploy yıxıldı, serverdə: deploy logs $name"
-    [ "$mode" = check ] || notify "❌ $name ${mode} ${target:0:8} yıxıldı ($dur). deploy logs $name"
-    log "YIXILDI ($dur) — log: $logfile" | tee -a "$logfile"
+    [ "$mode" = check ] || gh_status failure "deploy failed, on the server: deploy logs $name"
+    [ "$mode" = check ] || notify "❌ $name ${mode} ${target:0:8} failed ($dur). deploy logs $name"
+    log "FAILED ($dur) — log: $logfile" | tee -a "$logfile"
   fi
   exit "$rc"
 }

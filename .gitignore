@@ -1,4 +1,5 @@
-# Serverdə yaranan iş faylları — git-də yoxdur
+# Created on the server, never in git
+/config/
 /secrets.env
 /state/
 /logs/

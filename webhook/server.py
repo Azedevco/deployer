@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""GitHub webhook → deploy. Yalnız stdlib.
+"""GitHub webhook → deploy. Standard library only.
 
-nginx (deploy.azedev.com) → 127.0.0.1:9000/hook. Hər push imzası (X-Hub-Signature-256,
-WEBHOOK_SECRET) yoxlanılır; repo + branch projects/*.sh-dakı REPO/BRANCH ilə uyğun gəlirsə
-`deploy <ad>` arxa planda başladılır. Eyni layihənin deployları `deploy` daxilindəki flock ilə
-növbəyə düşür; növbədəki deploy həmişə origin-in son commit-ini götürür.
+A reverse proxy (nginx, Caddy) → 127.0.0.1:$WEBHOOK_PORT$WEBHOOK_PATH. Every push's signature
+(X-Hub-Signature-256, WEBHOOK_SECRET) is checked; when its repository and branch match a project's
+REPO / BRANCH in config/projects/*.sh, `deploy <name>` starts in the background. Deploys of one project
+queue on the flock inside `deploy`; a queued deploy always takes origin's newest commit.
 """
 import hashlib
 import hmac
@@ -17,12 +17,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(os.environ.get("DEPLOYER_ROOT", Path.home() / "deployer"))
+CONFIG = Path(os.environ.get("DEPLOYER_CONFIG", ROOT / "config"))
 PORT = int(os.environ.get("WEBHOOK_PORT", "9000"))
+HOOK_PATH = os.environ.get("WEBHOOK_PATH", "/hook")
 
 
 def load_secrets():
     env = {}
-    f = ROOT / "secrets.env"
+    f = CONFIG / "secrets.env"
+    if not f.exists():
+        f = ROOT / "secrets.env"  # the pre-config/ location
     if f.exists():
         for line in f.read_text().splitlines():
             m = re.match(r"\s*([A-Z_][A-Z0-9_]*)=(.*)", line)
@@ -32,9 +36,9 @@ def load_secrets():
 
 
 def load_projects():
-    """{(repo, branch): ad} — projects/<ad>.sh-dan REPO= və BRANCH= sətirləri."""
+    """{(repo, branch): name} from the REPO= and BRANCH= lines of config/projects/<name>.sh."""
     out = {}
-    for f in sorted((ROOT / "projects").glob("*.sh")):
+    for f in sorted((CONFIG / "projects").glob("*.sh")):
         text = f.read_text()
         repo = re.search(r'^REPO="?([^"\s]+)"?', text, re.M)
         branch = re.search(r'^BRANCH="?([^"\s]+)"?', text, re.M)
@@ -45,11 +49,11 @@ def load_projects():
 
 SECRET = (os.environ.get("WEBHOOK_SECRET") or load_secrets().get("WEBHOOK_SECRET", "")).encode()
 if not SECRET:
-    sys.exit("WEBHOOK_SECRET yoxdur (secrets.env)")
+    sys.exit("WEBHOOK_SECRET is not set (config/secrets.env)")
 
 
-# pm2-nin öz mühiti deploy-a keçməməlidir: NODE_CHANNEL_FD bun/node-a mövcud olmayan IPC fd-sini
-# göstərir (posix_spawn EBADF), pm_*/status və s. isə layihə skriptlərini çaşdıra bilər.
+# pm2's own environment must not reach deploy: NODE_CHANNEL_FD points bun/node at an IPC fd that does
+# not exist (posix_spawn EBADF), and pm_*/status and the like can confuse project scripts.
 PM2_KEYS = {"name", "namespace", "exec_interpreter", "merge_logs", "vizion", "autostart", "autorestart",
             "watch", "instance_var", "pmx", "automation", "treekill", "username", "windowsHide",
             "kill_retry_time", "exec_mode", "instances", "km_link", "vizion_running", "unique_id", "status",
@@ -58,7 +62,7 @@ PM2_KEYS = {"name", "namespace", "exec_interpreter", "merge_logs", "vizion", "au
 
 
 def clean_env():
-    # secrets.env-dəki adlar da çıxarılır: deploy onları özü fayldan oxuyur, mühitə export etmir.
+    # Names from secrets.env go too: deploy reads them from the file itself and never exports them.
     drop = PM2_KEYS | set(load_secrets())
     return {k: v for k, v in os.environ.items()
             if k not in drop and not k.startswith(("NODE_CHANNEL", "pm_"))}
@@ -77,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, "ok") if self.path == "/health" else self.reply(404, "not found")
 
     def do_POST(self):
-        if self.path != "/hook":
+        if self.path != HOOK_PATH:
             return self.reply(404, "not found")
         length = int(self.headers.get("Content-Length") or 0)
         if length > 5_000_000:
@@ -106,17 +110,17 @@ class Handler(BaseHTTPRequestHandler):
         if not name:
             return self.reply(202, f"no project for {repo}@{branch}")
 
-        # setsid -f: deploy webhook-un uşağı olmur (init-ə keçir). Webhook dərhal cavab verir
-        # (GitHub 10 s gözləyir), pm2 restart deploy-webhook isə gedən deployu öldürmür.
-        # with: uşaq log faylını miras alır, webhook öz nüsxəsini bağlayır (hər push bir fd sızdırırdı).
+        # setsid -f: deploy is not the webhook's child (it moves to init). The webhook answers at once
+        # (GitHub waits 10 s), and restarting the webhook never kills a running deploy.
+        # with: the child inherits the log file and the webhook closes its own copy (no fd leak per push).
         with open(ROOT / "logs" / "webhook-spawn.log", "ab") as logf:
             subprocess.Popen(["setsid", "-f", str(ROOT / "bin" / "deploy"), name], stdin=subprocess.DEVNULL,
                              stdout=logf, stderr=logf, env=clean_env())
-        self.log_message("deploy %s başladı (%s %s)", name, repo, (p.get("after") or "")[:8])
+        self.log_message("deploy %s started (%s %s)", name, repo, (p.get("after") or "")[:8])
         return self.reply(202, f"deploy {name} started")
 
 
 if __name__ == "__main__":
     (ROOT / "logs").mkdir(parents=True, exist_ok=True)
-    print(f"webhook dinləyir: 127.0.0.1:{PORT}, layihələr: {sorted(load_projects().values())}", flush=True)
+    print(f"webhook listening on 127.0.0.1:{PORT}{HOOK_PATH}, projects: {sorted(load_projects().values())}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
