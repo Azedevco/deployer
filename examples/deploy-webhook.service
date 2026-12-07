@@ -1,0 +1,16 @@
+# systemd user unit for the webhook; bootstrap.sh --systemd installs it with @ROOT@ filled in.
+# Environment= lines may set WEBHOOK_PORT, WEBHOOK_PATH or DEPLOYER_CONFIG.
+[Unit]
+Description=deployer webhook
+After=network-online.target
+
+[Service]
+Environment=DEPLOYER_ROOT=@ROOT@
+ExecStart=/usr/bin/env python3 @ROOT@/webhook/server.py
+Restart=always
+RestartSec=2
+# deploy runs detached (setsid -f): stopping the webhook never stops a deploy.
+KillMode=process
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+# Created on the server, never in git
+/config/
+/secrets.env
+/state/
+/logs/
+/work/
+/cache/
+/run/
+__pycache__/

@@ -1,0 +1,8 @@
+# Inside an existing site block: only the webhook path reaches the deployer.
+# (Set WEBHOOK_PATH=/hooks/github for the webhook if you keep a different path.)
+deploy.example.com {
+	handle /hook {
+		reverse_proxy 127.0.0.1:9000
+	}
+	respond 404
+}
