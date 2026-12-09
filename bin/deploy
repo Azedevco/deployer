@@ -58,6 +58,67 @@ pages_deploy() { # <dir> <pages-project>
       --commit-hash="$(git rev-parse HEAD)" --commit-dirty=true)
 }
 
+# After a Pages upload. A request that reaches Cloudflare before the new files are everywhere gets the site's HTML
+# fallback, and an /assets/*.js URL with an immutable _headers rule then keeps that HTML for a year: the app stays blank
+# (bordaz.app, 01.12 and 09.12.2026). Wait, load this build's scripts as a desktop, a phone and a tablet browser (the
+# edge caches per device type), purge the ones that came back as HTML and look again; if that does not help, purge the
+# whole zone; if still not, fail the publish and say so on Telegram. Purging needs the token's Zone → Cache Purge.
+PAGES_VERIFY_WAIT="${PAGES_VERIFY_WAIT:-75}"
+PAGES_UAS=(
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+  "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/604.1"
+)
+
+# The URLs (<site> + each line of <list>, a path such as /assets/x.js) that some device type gets as non-JavaScript.
+pages_bad_scripts() { # <site> <list>
+  local ua
+  for ua in "${PAGES_UAS[@]}"; do
+    sed "s|^|$1|" "$2" | xargs -P 12 -I{} sh -c \
+      'ct=$(curl -s -m 20 -o /dev/null -w "%{content_type}" -A "$1" "$2"); case "$ct" in *javascript*) ;; *) echo "$2" ;; esac' _ "$ua" {}
+  done | sort -u
+}
+
+cf_api() { # <method> <path> [json]
+  curl -fsS -m 30 -X "$1" "https://api.cloudflare.com/client/v4$2" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+    -H "Content-Type: application/json" ${3:+--data "$3"}
+}
+
+# Purge these URLs (one per line) for every device type, 10 URLs × 3 types a call; or the whole zone with "everything".
+cf_purge() { # <zone name> <urls | everything>
+  local zone urls batch
+  zone=$(cf_api GET "/zones?name=$1" | jq -r '.result[0].id // empty') || return 1
+  [ -n "$zone" ] || return 1
+  if [ "$2" = everything ]; then cf_api POST "/zones/$zone/purge_cache" '{"purge_everything":true}' >/dev/null; return; fi
+  urls="$2"
+  while [ -n "$urls" ]; do
+    batch=$(printf '%s\n' "$urls" | head -10); urls=$(printf '%s\n' "$urls" | tail -n +11)
+    cf_api POST "/zones/$zone/purge_cache" "$(printf '%s\n' "$batch" | jq -Rsc 'split("\n") | map(select(. != "")) |
+      {files: [.[] as $u | ("desktop","mobile","tablet") as $d | {url: $u, headers: {"CF-Device-Type": $d}}]}')" >/dev/null || return 1
+  done
+}
+
+pages_verify() { # <site, e.g. https://bordaz.app> <file listing this build's script paths> <zone name>
+  local site="$1" list="$2" zone="$3" bad
+  log "── verify ($(wc -l < "$list") scripts, after ${PAGES_VERIFY_WAIT}s)"
+  sleep "$PAGES_VERIFY_WAIT"
+  bad=$(pages_bad_scripts "$site" "$list")
+  [ -z "$bad" ] && { log "scripts ok"; return 0; }
+  log "SERVED AS HTML ($(printf '%s\n' "$bad" | wc -l)): $(printf '%s\n' "$bad" | head -5 | tr '\n' ' ')— purging them"
+  cf_purge "$zone" "$bad" || log "purge by URL failed (token without Zone → Cache Purge?)"
+  sleep 20
+  bad=$(pages_bad_scripts "$site" "$list")
+  [ -z "$bad" ] && { log "purged, scripts ok"; return 0; }
+  log "still HTML after the URL purge: purging the whole zone"
+  cf_purge "$zone" everything || log "purge everything failed"
+  sleep 20
+  bad=$(pages_bad_scripts "$site" "$list")
+  [ -z "$bad" ] && { log "purged everything, scripts ok"; return 0; }
+  log "STILL SERVED AS HTML: Cloudflare → $zone → Caching → Purge Everything by hand"
+  notify "⚠️ $zone: scripts served as HTML after deploy (the app may be blank). Cloudflare → $zone → Caching → Purge Everything. $(printf '%s\n' "$bad" | head -3 | tr '\n' ' ')"
+  return 1
+}
+
 die() { echo "deploy: $*" >&2; exit 2; }
 log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
 
