@@ -74,7 +74,10 @@ config/projects/<name>.sh   one file per project
    `application/json`, the `WEBHOOK_SECRET`, only the `push` event.
 
 Helpers available to project files: `pages_deploy <dir> <pages-project>` (Cloudflare Pages through wrangler,
-with `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`), `log`, and `ensure_node`.
+with `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`), `log`, `notify` and `ensure_node`. After a Pages upload,
+`pages_verify <site> <list> <zone>` waits `PAGES_VERIFY_WAIT` seconds (75), loads the scripts named in `<list>`
+(one `/assets/x.js` path a line) as a desktop, a phone and a tablet browser, and purges those Cloudflare cached as
+HTML (then the whole zone; then it fails the publish and notifies). Purging needs the token's Zone → Cache Purge.
 
 ## Webhook settings
 
