@@ -277,12 +277,12 @@ run_deploy() {
   else
     target=$(git rev-parse --verify -q "origin/${ref:-$BRANCH}^{commit}" || git rev-parse --verify -q "${ref}^{commit}") \
       || { log "ref not found: ${ref:-origin/$BRANCH}"; return 1; }
-    if [ "$target" = "$prev" ] && [ -z "$ref" ] && [ -z "${FORCE:-}" ] && [ "$mode" != check ]; then
-      log "$name is already at ${target:0:8}, nothing to do (FORCE=1 to redeploy)"; return 0
+    if [ "$target" = "$prev" ] && [ -z "$ref" ] && [ "$mode" != check ]; then
+      log "$name is already at ${target:0:8}, nothing to do (--ref to redeploy)"; return 0
     fi
-    if [ -z "$ref" ] && [ -z "${FORCE:-}" ] && grep -qx "result=fail" "$STATE/$name.last" 2>/dev/null \
+    if [ -z "$ref" ] && grep -qx "result=fail" "$STATE/$name.last" 2>/dev/null \
        && grep -qx "sha=$target" "$STATE/$name.last"; then
-      log "${target:0:8} already failed, not retried (push again or FORCE=1 deploy $name)"; SKIPPED=1; return 0
+      log "${target:0:8} already failed, not retried (push again or deploy $name --ref <branch>)"; SKIPPED=1; return 0
     fi
     log "DEPLOY $name: ${prev:0:8} → ${target:0:8} ($(git log -1 --format=%s "$target"))"
   fi
@@ -290,7 +290,7 @@ run_deploy() {
 
   local rc
   ensure_node || { log "could not install node $NODE_VERSION"; return 1; }
-  if [ "$mode" != rollback ] && [ -z "${SKIP_CHECK:-}" ]; then
+  if [ "$mode" != rollback ]; then
     log "── check (work tree${NODE_VERSION:+, node $NODE_VERSION})"
     W=$(prepare_work) || { log "could not prepare the work tree"; return 1; }
     phase "$W" check; rc=$?
@@ -347,8 +347,6 @@ main() {
       *) die "unknown argument: $1" ;;
     esac; shift
   done
-  # SKIP_CHECK skips the check phase: with --check-only it would go on to release.
-  [ "$mode" = check ] && [ -n "${SKIP_CHECK:-}" ] && die "--check-only does not work with SKIP_CHECK"
 
   mkdir -p "$LOGS/$name"
   logfile="$LOGS/$name/$(date '+%Y%m%d-%H%M%S').log"
@@ -361,9 +359,9 @@ main() {
   dur=$(( $(date +%s) - started ))s
   if [ "$rc" = 0 ]; then
     # Recorded only when live really changed: --check-only and skipped commits must not become
-    # rollback targets (.ok), even with --ref / FORCE.
+    # rollback targets (.ok), even with --ref.
     if [ -z "${SKIPPED:-}${CHECKONLY:-}" ] && [ -n "${target:-}" ] \
-       && { [ "$target" != "${prev:-}" ] || [ -n "${FORCE:-}${ref}" ] || [ "$mode" = rollback ]; }; then
+       && { [ "$target" != "${prev:-}" ] || [ -n "${ref}" ] || [ "$mode" = rollback ]; }; then
       save_state ok "$target"; gh_status success "deployed ($dur)"
       notify "✅ $name ${mode} ${target:0:8} ($dur)"
     fi

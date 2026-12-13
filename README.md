@@ -23,12 +23,10 @@ git push → GitHub webhook → reverse proxy (nginx / Caddy) → webhook/server
 ```
 deploy status                 last result of every project
 deploy <name>                 deploy origin/<BRANCH> (does nothing when already there)
-FORCE=1 deploy <name>         redeploy the same commit, or retry a failed one
 deploy <name> --ref <sha>     a specific commit or branch
 deploy <name> --check-only    only test/build; live is untouched
 deploy <name> --rollback      back to the last good deploy before the current one
 deploy logs <name> [N]        tail of the newest log
-SKIP_CHECK=1 deploy <name>    without tests (emergencies only)
 deploy backup                 dump every database and uploads folder (run nightly by cron)
 deploy list                   configured projects
 ```
